@@ -35,7 +35,7 @@ Pick the cleanest mechanism for the task:
 - Write a crisp **Execution Brief** for each unit containing:
   - **Objective**: What exact behavior or fix is required.
   - **Scope & Files**: Exact paths to read/modify and what NOT to touch.
-  - **Constraints**: Coding style, API contracts, edge cases.
+  - **Constraints**: Coding style, API contracts, edge cases. Explicitly tell Astra to keep the implementation simple, avoid overly defensive boilerplate for internal invariants, and avoid bloated/speculative test suites.
   - **Verification**: Exact test/build/lint commands Astra must run and pass.
 
 ### Phase 2: Delegate to OpenAI Astra
@@ -46,7 +46,11 @@ Pick the cleanest mechanism for the task:
 
 ### Phase 3: Review & Verify (Gemini 4)
 - Inspect the resulting diff (`git diff` / `read_file`) and verify acceptance criteria independently.
-- If tests failed, edge cases were missed, or style issues exist, send targeted review notes back to the **same** Astra session (`send_message` to the subagent or `astra_reply` with its `session_id`) so Astra iterates with full prior context.
+- **Enforce simplicity and signal-to-noise** on every diff before accepting:
+  - **Simple over clever**: Reject premature abstractions, extra indirection, unused hooks/options, or sprawling diffs that touch code outside the brief.
+  - **Not overly defensive**: Validate at real external boundaries, not internal call sites. Flag and remove redundant `try/except`, impossible-state guards, silent fallbacks that hide bugs, or repetitive type/null checks for already-typed internal code.
+  - **No test creation spirals**: Keep tests targeted to the actual behavior change and real regression risks. Push back on redundant permutations, mock-heavy tautologies, testing framework/stdlib internals, or endless "add one more test" follow-up turns. Once the behavior is verified and existing tests pass, stop iterating.
+- If real bugs remain—or if the diff needs trimming for over-engineering or test bloat—send one focused review note back to the **same** Astra session (`send_message` to the subagent or `astra_reply` with its `session_id`) so Astra fixes it with full prior context.
 
 ### Phase 4: Integrate & Summarize (Gemini 4)
 - If parallel subagents used `share`/`branch` workspaces, integrate their changes cleanly and run a final verification pass.
