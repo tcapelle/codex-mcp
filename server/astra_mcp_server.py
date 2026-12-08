@@ -27,7 +27,7 @@ from typing import Any, Callable
 import uuid
 
 SERVER_NAME = "astra-executor-codex"
-SERVER_VERSION = "1.2.0"
+SERVER_VERSION = "1.2.1"
 DEFAULT_PROTOCOL_VERSION = "2025-06-18"
 SUPPORTED_PROTOCOL_VERSIONS = {"2024-11-05", "2025-06-18"}
 
@@ -506,6 +506,20 @@ class StreamEventAccumulator:
             except Exception:
                 pass
 
+    def add_error(self, msg: str) -> None:
+        with self._lock:
+            if len(self.errors) < 50:
+                self.errors.append(msg[:1000])
+
+    def summary_counts(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "session_id": self.session_id,
+                "total_commands": self.total_commands,
+                "total_file_changes": self.total_file_changes,
+                "active_command": self.active_command,
+            }
+
     def snapshot(self, since_seq: int = 0) -> dict[str, Any]:
         with self._lock:
             timeline_list = [ev for ev in self.timeline if ev["seq"] > since_seq]
@@ -570,9 +584,19 @@ class RunState:
         end = self.finished_at if self.finished_at is not None else time.time()
         return max(0.0, round(end - self.started_at, 1))
 
-    def to_structured(self, *, since_seq: int = 0) -> dict[str, Any]:
+    def to_structured(self, *, since_seq: int = 0, compact: bool = False) -> dict[str, Any]:
         snap = self.acc.snapshot(since_seq=since_seq)
         sid = snap["session_id"] or self.session_id_hint
+        timeline = snap["timeline"]
+        final_msg = snap["final_message"]
+        if compact:
+            # Keep persisted CallToolResult comfortably below Antigravity's 1 MiB trajectory cap
+            timeline = [
+                {k: (v[:400] if k == "detail" and isinstance(v, str) else v) for k, v in ev.items()}
+                for ev in timeline[-60:]
+            ]
+            if len(final_msg) > 65536:
+                final_msg = final_msg[:65536] + "\n… [truncated in structuredContent; open Astra Monitor for full output]"
         return {
             "run_id": self.run_id,
             "kind": self.kind,
@@ -598,17 +622,17 @@ class RunState:
             "total_file_changes": snap["total_file_changes"],
             "todo_items": snap["todo_items"],
             "git_diff_stat": self.git_diff_stat,
-            "timeline": snap["timeline"],
+            "timeline": timeline,
             "last_seq": snap["seq"],
             "errors": snap["errors"],
-            "final_message": snap["final_message"],
+            "final_message": final_msg,
             "stdout_truncated": snap["stdout_truncated"],
             "partial_trailing_record": snap["partial_trailing_record"],
             "stderr_tail": self.stderr_tail if self.status not in ("running", "success") else "",
         }
 
     def to_summary_row(self) -> dict[str, Any]:
-        snap = self.acc.snapshot()
+        counts = self.acc.summary_counts()
         return {
             "run_id": self.run_id,
             "kind": self.kind,
@@ -616,12 +640,12 @@ class RunState:
             "model": self.model,
             "cwd": self.cwd,
             "sandbox": self.sandbox,
-            "session_id": snap["session_id"] or self.session_id_hint,
+            "session_id": counts["session_id"] or self.session_id_hint,
             "prompt_preview": self.prompt_preview,
             "elapsed_s": self.elapsed(),
-            "total_commands": snap["total_commands"],
-            "total_file_changes": snap["total_file_changes"],
-            "active_command": snap["active_command"],
+            "total_commands": counts["total_commands"],
+            "total_file_changes": counts["total_file_changes"],
+            "active_command": counts["active_command"],
             "started_at": self.started_at,
         }
 
@@ -691,11 +715,15 @@ def _register_run(run: RunState, req_id: Any | None = None) -> None:
     with state_lock:
         run_registry[run.run_id] = run
         run_order.append(run.run_id)
-        while len(run_order) > MAX_RUNS_RETAINED:
-            old_id = run_order.popleft()
-            old = run_registry.get(old_id)
-            if old and old.done_event.is_set():
-                run_registry.pop(old_id, None)
+        if len(run_order) > MAX_RUNS_RETAINED:
+            # Evict only completed runs so active jobs stay visible in the monitor
+            for rid in list(run_order):
+                if len(run_order) <= MAX_RUNS_RETAINED:
+                    break
+                candidate = run_registry.get(rid)
+                if candidate is not None and candidate.done_event.is_set():
+                    run_order.remove(rid)
+                    run_registry.pop(rid, None)
         if req_id is not None:
             req_to_run[req_id] = run
 
@@ -794,11 +822,22 @@ def format_run_markdown(data: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _pgroup_alive(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
 def _terminate_process_group(proc: subprocess.Popen[bytes]) -> None:
-    if proc.poll() is not None:
+    pgid = proc.pid
+    if proc.poll() is not None and not _pgroup_alive(pgid):
         return
     try:
-        os.killpg(proc.pid, signal.SIGTERM)
+        os.killpg(pgid, signal.SIGTERM)
     except ProcessLookupError:
         return
     except OSError:
@@ -808,12 +847,12 @@ def _terminate_process_group(proc: subprocess.Popen[bytes]) -> None:
             pass
     deadline = time.monotonic() + KILL_GRACE_SECONDS
     while time.monotonic() < deadline:
-        if proc.poll() is not None:
+        if proc.poll() is not None and not _pgroup_alive(pgid):
             return
         time.sleep(0.05)
-    if proc.poll() is None:
+    if proc.poll() is None or _pgroup_alive(pgid):
         try:
-            os.killpg(proc.pid, signal.SIGKILL)
+            os.killpg(pgid, signal.SIGKILL)
         except ProcessLookupError:
             return
         except OSError:
@@ -830,9 +869,10 @@ def _terminate_process_group(proc: subprocess.Popen[bytes]) -> None:
 def _drain_stdout(pipe: Any, acc: StreamEventAccumulator) -> None:
     total_bytes = 0
     buf = bytearray()
+    reader = getattr(pipe, "read1", pipe.read)
     try:
         while True:
-            chunk = pipe.read(8192)
+            chunk = reader(8192)
             if not chunk:
                 break
             if total_bytes < MAX_STDOUT_BYTES:
@@ -903,34 +943,34 @@ def _execute_run(
 ) -> None:
     def _run_body() -> None:
         if run.cancel_event.is_set() or shutdown_event.is_set():
-            run.status = "cancelled"
-            run.acc.errors.append("Execution cancelled before starting.")
+            run.acc.add_error("Execution cancelled before starting.")
             run.finished_at = time.time()
+            run.status = "cancelled"
             run.done_event.set()
             return
 
         if os.environ.get(RECURSION_ENV_VAR) == "1":
-            run.status = "failed"
-            run.acc.errors.append("Refusing nested execution: ASTRA_MCP_ACTIVE is already set.")
+            run.acc.add_error("Refusing nested execution: ASTRA_MCP_ACTIVE is already set.")
             run.finished_at = time.time()
+            run.status = "failed"
             run.done_event.set()
             return
 
         codex_bin = cmd[0]
         if not (os.path.isfile(codex_bin) and os.access(codex_bin, os.X_OK)):
-            run.status = "failed"
-            run.acc.errors.append(f"Codex CLI binary is missing or not executable: {codex_bin}")
+            run.acc.add_error(f"Codex CLI binary is missing or not executable: {codex_bin}")
             run.finished_at = time.time()
+            run.status = "failed"
             run.done_event.set()
             return
 
         acquired = run_semaphore.acquire(blocking=False)
         if not acquired:
-            run.status = "failed"
-            run.acc.errors.append(
+            run.acc.add_error(
                 f"Concurrency limit reached ({MAX_CONCURRENT_RUNS} active Astra runs). Retry once a run finishes."
             )
             run.finished_at = time.time()
+            run.status = "failed"
             run.done_event.set()
             return
 
@@ -991,9 +1031,9 @@ def _execute_run(
         except Exception as exc:
             if proc is not None:
                 _terminate_process_group(proc)
-            run.acc.errors.append(f"Failed to invoke Codex CLI: {exc}")
-            run.status = "failed"
+            run.acc.add_error(f"Failed to invoke Codex CLI: {exc}")
             run.finished_at = time.time()
+            run.status = "failed"
             run.done_event.set()
             return
         finally:
@@ -1015,11 +1055,11 @@ def _execute_run(
                 )
 
         if cancelled:
-            run.acc.errors.append("Execution cancelled by client or server shutdown.")
-            run.status = "cancelled"
+            run.acc.add_error("Execution cancelled by client or server shutdown.")
+            terminal_status = "cancelled"
         elif timed_out:
-            run.acc.errors.append(f"Timed out after {run.timeout_seconds}s.")
-            run.status = "timed_out"
+            run.acc.add_error(f"Timed out after {run.timeout_seconds}s.")
+            terminal_status = "timed_out"
         elif (
             run.exit_code == 0
             and snap["turn_completed"]
@@ -1027,17 +1067,18 @@ def _execute_run(
             and not snap["errors"]
             and (not require_session_id or bool(sid))
         ):
-            run.status = "success"
+            terminal_status = "success"
         elif run.exit_code == 0 and not snap["turn_completed"]:
-            run.acc.errors.append("Codex exited 0 without emitting a terminal turn.completed event.")
-            run.status = "incomplete"
+            run.acc.add_error("Codex exited 0 without emitting a terminal turn.completed event.")
+            terminal_status = "incomplete"
         elif run.exit_code == 0 and require_session_id and not sid:
-            run.acc.errors.append("Codex exited 0 without emitting a valid thread_id.")
-            run.status = "incomplete"
+            run.acc.add_error("Codex exited 0 without emitting a valid thread_id.")
+            terminal_status = "incomplete"
         else:
-            run.status = "failed"
+            terminal_status = "failed"
 
         run.finished_at = time.time()
+        run.status = terminal_status
         run.done_event.set()
 
     try:
@@ -1101,6 +1142,7 @@ def _build_execute_spec(
     args: dict[str, Any],
     *,
     progress_token: Any = None,
+    default_timeout: int = DEFAULT_TIMEOUT,
 ) -> tuple[RunState | None, list[str] | None, str | None]:
     prompt = args.get("prompt")
     if not isinstance(prompt, str) or not prompt.strip():
@@ -1126,7 +1168,7 @@ def _build_execute_spec(
     if skip_err or skip_git is None:
         return None, None, skip_err or "Invalid `skip_git_repo_check`."
 
-    timeout_seconds, timeout_err = _parse_timeout_arg(args)
+    timeout_seconds, timeout_err = _parse_timeout_arg(args, default=default_timeout)
     if timeout_err or timeout_seconds is None:
         return None, None, timeout_err or "Invalid `timeout_seconds`."
 
@@ -1168,8 +1210,10 @@ def _build_execute_spec(
         cmd.extend(["--add-dir", d])
     cmd.extend(["--", "-"])
 
+    run_holder: list[RunState] = []
+
     def _on_event(ev: dict[str, Any]) -> None:
-        if progress_token is not None:
+        if progress_token is not None and (not run_holder or not run_holder[0].done_event.is_set()):
             send_progress(progress_token, ev["seq"], f"[{ev['kind']}] {ev['summary']}")
 
     run = RunState(
@@ -1183,6 +1227,7 @@ def _build_execute_spec(
         additional_dirs=tuple(validated_add_dirs),
         acc=StreamEventAccumulator(on_event=_on_event),
     )
+    run_holder.append(run)
     return run, cmd, None
 
 
@@ -1190,6 +1235,7 @@ def _build_reply_spec(
     args: dict[str, Any],
     *,
     progress_token: Any = None,
+    default_timeout: int = DEFAULT_TIMEOUT,
 ) -> tuple[RunState | None, list[str] | None, SessionRecord | None, str | None]:
     session_id_raw = args.get("session_id")
     if not isinstance(session_id_raw, str) or not UUID_RE.match(session_id_raw.strip()):
@@ -1245,7 +1291,7 @@ def _build_reply_spec(
     if skip_err or skip_git is None:
         return None, None, None, skip_err or "Invalid `skip_git_repo_check`."
 
-    timeout_seconds, timeout_err = _parse_timeout_arg(args)
+    timeout_seconds, timeout_err = _parse_timeout_arg(args, default=default_timeout)
     if timeout_err or timeout_seconds is None:
         return None, None, None, timeout_err or "Invalid `timeout_seconds`."
 
@@ -1265,8 +1311,10 @@ def _build_reply_spec(
         cmd.extend(["-c", effort_cfg])
     cmd.extend(["--", session_id, "-"])
 
+    run_holder: list[RunState] = []
+
     def _on_event(ev: dict[str, Any]) -> None:
-        if progress_token is not None:
+        if progress_token is not None and (not run_holder or not run_holder[0].done_event.is_set()):
             send_progress(progress_token, ev["seq"], f"[{ev['kind']}] {ev['summary']}")
 
     run = RunState(
@@ -1281,10 +1329,13 @@ def _build_reply_spec(
         session_id_hint=session_id,
         acc=StreamEventAccumulator(on_event=_on_event),
     )
+    run_holder.append(run)
     return run, cmd, record, None
 
 
 def _make_tool_response(text: str, *, is_error: bool, structured: dict[str, Any] | None = None) -> dict[str, Any]:
+    if len(text) > 120000:
+        text = text[:120000] + "\n… [truncated; inspect full output via Astra Monitor]"
     res: dict[str, Any] = {
         "content": [{"type": "text", "text": text}],
         "isError": is_error,
@@ -1300,10 +1351,10 @@ def tool_astra_execute(req_id: Any, args: dict[str, Any], progress_token: Any) -
         return _make_tool_response(err or "Invalid arguments.", is_error=True)
     _register_run(run, req_id=req_id)
     _execute_run(run, cmd, prompt=args["prompt"], require_session_id=True, req_id=req_id)
-    structured = run.to_structured()
+    structured = run.to_structured(compact=True)
     return _make_tool_response(
         format_run_markdown(structured),
-        is_error=run.status != "success",
+        is_error=structured["status"] != "success",
         structured=structured,
     )
 
@@ -1321,23 +1372,23 @@ def tool_astra_reply(req_id: Any, args: dict[str, Any], progress_token: Any) -> 
         session_lock=record.lock,
         req_id=req_id,
     )
-    structured = run.to_structured()
+    structured = run.to_structured(compact=True)
     return _make_tool_response(
         format_run_markdown(structured),
-        is_error=run.status != "success",
+        is_error=structured["status"] != "success",
         structured=structured,
     )
 
 
 def tool_astra_start(_req_id: Any, args: dict[str, Any], _progress_token: Any) -> dict[str, Any]:
     if args.get("session_id"):
-        run, cmd, record, err = _build_reply_spec(args)
+        run, cmd, record, err = _build_reply_spec(args, default_timeout=MAX_TIMEOUT)
         if err or run is None or cmd is None or record is None:
             return _make_tool_response(err or "Invalid arguments.", is_error=True)
         require_sid = False
         sess_lock = record.lock
     else:
-        run, cmd, err = _build_execute_spec(args)
+        run, cmd, err = _build_execute_spec(args, default_timeout=MAX_TIMEOUT)
         if err or run is None or cmd is None:
             return _make_tool_response(err or "Invalid arguments.", is_error=True)
         require_sid = True
@@ -1356,9 +1407,8 @@ def tool_astra_start(_req_id: Any, args: dict[str, Any], _progress_token: Any) -
     with state_lock:
         worker_threads.add(t)
     t.start()
-    time.sleep(0.05)  # Give thread a moment to flip status to running / fail fast if saturated
-    structured = run.to_structured()
-    is_err = run.status in ("failed", "cancelled", "timed_out", "incomplete")
+    structured = run.to_structured(compact=True)
+    is_err = structured["status"] in ("failed", "cancelled", "timed_out", "incomplete")
     return _make_tool_response(format_run_markdown(structured), is_error=is_err, structured=structured)
 
 
@@ -1383,8 +1433,8 @@ def tool_astra_status(_req_id: Any, args: dict[str, Any], _progress_token: Any) 
     if wait_seconds > 0 and not run.done_event.is_set():
         run.done_event.wait(timeout=wait_seconds)
 
-    structured = run.to_structured(since_seq=since_seq)
-    is_err = run.status in ("failed", "cancelled", "timed_out", "incomplete")
+    structured = run.to_structured(since_seq=since_seq, compact=True)
+    is_err = structured["status"] in ("failed", "cancelled", "timed_out", "incomplete")
     return _make_tool_response(format_run_markdown(structured), is_error=is_err, structured=structured)
 
 
@@ -1396,28 +1446,45 @@ def tool_astra_cancel(_req_id: Any, args: dict[str, Any], _progress_token: Any) 
         run = run_registry.get(run_id.strip())
     if run is None:
         return _make_tool_response(f"Unknown `run_id`: {run_id}", is_error=True)
+
+    if run.done_event.is_set():
+        structured = run.to_structured(compact=True)
+        return _make_tool_response(
+            f"Run `{run.run_id}` already finished (status={structured['status']}).",
+            is_error=False,
+            structured=structured,
+        )
+
     run.cancel_event.set()
     if run.proc is not None:
         _terminate_process_group(run.proc)
-    run.done_event.wait(timeout=5.0)
-    structured = run.to_structured()
-    return _make_tool_response(f"Cancelled run `{run.run_id}` (status={run.status}).", is_error=False, structured=structured)
+    finished = run.done_event.wait(timeout=5.0)
+    structured = run.to_structured(compact=True)
+    msg = (
+        f"Cancelled run `{run.run_id}` (status={structured['status']})."
+        if finished
+        else f"Cancellation requested for `{run.run_id}` (current status={structured['status']})."
+    )
+    return _make_tool_response(msg, is_error=False, structured=structured)
 
 
-def tool_open_astra_monitor(_req_id: Any, args: dict[str, Any], _progress_token: Any) -> dict[str, Any]:
-    run_id = args.get("run_id")
+def _select_runs(run_id: Any, *, allow_fallback: bool) -> tuple[list[RunState], RunState | None]:
     with state_lock:
         ordered = [run_registry[rid] for rid in reversed(run_order) if rid in run_registry]
     selected = None
     if isinstance(run_id, str) and run_id.strip():
         selected = next((r for r in ordered if r.run_id == run_id.strip()), None)
-    if selected is None and ordered:
+    elif allow_fallback and ordered:
         selected = next((r for r in ordered if r.status in ("running", "queued")), ordered[0])
+    return ordered, selected
 
+
+def tool_open_astra_monitor(_req_id: Any, args: dict[str, Any], _progress_token: Any) -> dict[str, Any]:
+    ordered, selected = _select_runs(args.get("run_id"), allow_fallback=True)
     payload = {
         "mode": "monitor",
         "runs": [r.to_summary_row() for r in ordered[:25]],
-        "active_run": selected.to_structured() if selected else None,
+        "active_run": selected.to_structured(compact=True) if selected else None,
     }
     summary = (
         f"Astra Monitor: {len(ordered)} recorded run(s)"
@@ -1427,22 +1494,11 @@ def tool_open_astra_monitor(_req_id: Any, args: dict[str, Any], _progress_token:
 
 
 def tool_astra_app_snapshot(_req_id: Any, args: dict[str, Any], _progress_token: Any) -> dict[str, Any]:
-    run_id = args.get("run_id")
-    cwd_hint = args.get("cwd")
-    with state_lock:
-        ordered = [run_registry[rid] for rid in reversed(run_order) if rid in run_registry]
-    selected = None
-    if isinstance(run_id, str) and run_id.strip():
-        selected = next((r for r in ordered if r.run_id == run_id.strip()), None)
-    elif isinstance(cwd_hint, str) and cwd_hint.strip():
-        resolved_hint = os.path.realpath(os.path.expanduser(cwd_hint.strip()))
-        selected = next((r for r in ordered if r.cwd == resolved_hint), None)
-    if selected is None and ordered:
-        selected = next((r for r in ordered if r.status in ("running", "queued")), ordered[0])
-
+    allow_fallback = bool(args.get("monitor", False))
+    ordered, selected = _select_runs(args.get("run_id"), allow_fallback=allow_fallback)
     payload = {
         "runs": [r.to_summary_row() for r in ordered[:25]],
-        "active_run": selected.to_structured() if selected else None,
+        "active_run": selected.to_structured(compact=False) if selected else None,
     }
     return _make_tool_response("ok", is_error=False, structured=payload)
 
@@ -1671,7 +1727,7 @@ TOOLS = [
             "type": "object",
             "properties": {
                 "run_id": {"type": "string"},
-                "cwd": {"type": "string"},
+                "monitor": {"type": "boolean", "default": False},
             },
         },
     },
@@ -1757,8 +1813,9 @@ def handle_cancellation(params: Any) -> None:
         run = req_to_run.get(target_id)
     if run is not None:
         run.cancel_event.set()
-        if run.proc is not None:
-            _terminate_process_group(run.proc)
+        proc = run.proc
+        if proc is not None:
+            threading.Thread(target=_terminate_process_group, args=(proc,), daemon=True).start()
 
 
 def dispatch_single(msg: Any) -> None:

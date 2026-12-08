@@ -11,7 +11,7 @@ Global Antigravity plugin and hardened zero-dependency Python MCP stdio bridge t
    ```bash
    git clone https://github.com/tcapelle/codex-mcp.git ~/.gemini/config/plugins/astra-executor
    ```
-3. Antigravity automatically discovers the plugin (`astra-executor`) and launches the MCP server via `uv run --quiet --frozen --project ${PLUGIN_ROOT} python ${PLUGIN_ROOT}/server/astra_mcp_server.py`. On first use, approve `astra_execute` once from a main chat session (select **Always allow** if desired) so background `astra-executor` subagents can run without permission-prompt timeouts.
+3. Antigravity automatically discovers the plugin (`astra-executor`) and launches the MCP server via `/bin/sh ${PLUGIN_ROOT}/server/run.sh ${PLUGIN_ROOT}` (which adds `~/.local/bin` and Homebrew to `PATH` and `exec`s `uv run --quiet --frozen`). On first use, approve `astra_execute` once from a main chat session (select **Always allow** if desired) so background `astra-executor` subagents can run without permission-prompt timeouts.
 
 ## Components
 

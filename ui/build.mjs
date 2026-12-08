@@ -1,9 +1,11 @@
 import * as esbuild from 'esbuild';
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
+const uiDir = path.dirname(fileURLToPath(import.meta.url));
 const res = await esbuild.build({
-  entryPoints: ['src/app.ts'],
+  entryPoints: [path.join(uiDir, 'src/app.ts')],
   bundle: true,
   minify: true,
   format: 'iife',
@@ -188,6 +190,13 @@ body {
   color: var(--color-text-danger, #f87171);
   font-size: 11.5px;
 }
+.notice {
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: var(--color-background-warning, rgba(245,158,11,0.14));
+  color: var(--color-text-warning, #fbbf24);
+  font-size: 11.5px;
+}
 .empty { color: var(--color-text-secondary, #9aa0aa); padding: 8px 2px; }
 `;
 
@@ -206,7 +215,6 @@ const html = `<!doctype html>
 </html>
 `;
 
-const outPath = path.resolve('dist/astra_app.html');
-fs.mkdirSync(path.dirname(outPath), { recursive: true });
+const outPath = path.join(uiDir, 'astra_app.html');
 fs.writeFileSync(outPath, html, 'utf8');
 console.log(`Built ${outPath} (${Buffer.byteLength(html, 'utf8')} bytes)`);

@@ -16,13 +16,6 @@ type TimelineEvent = {
   path?: string;
 };
 
-type CommandEntry = {
-  command: string;
-  exit_code?: number | null;
-  status?: string;
-  output_tail?: string;
-};
-
 type FileChange = {
   path: string;
   kind: string;
@@ -46,18 +39,14 @@ type RunData = {
     output_tokens?: number;
     reasoning_output_tokens?: number;
   } | null;
-  reasoning?: string[];
-  commands_run?: CommandEntry[];
   total_commands?: number;
-  failed_commands?: number;
   file_changes?: FileChange[];
-  total_file_changes?: number;
   todo_items?: { text: string; completed: boolean }[];
   git_diff_stat?: string | null;
   timeline?: TimelineEvent[];
+  last_seq?: number;
   errors?: string[];
   final_message?: string;
-  stderr_tail?: string;
 };
 
 type RunSummary = {
@@ -71,17 +60,19 @@ type RunSummary = {
   total_file_changes: number;
 };
 
-const app = new App({ name: 'Astra Executor Monitor', version: '1.2.0' }, {});
+const app = new App({ name: 'Astra Executor Monitor', version: '1.2.1' }, {});
 const root = document.getElementById('root')!;
 
 let currentRun: RunData | null = null;
 let allRuns: RunSummary[] = [];
 let lockedRunId: string | null = null;
-let pendingCwdHint: string | null = null;
 let pendingInputArgs: Record<string, unknown> | null = null;
 let pollTimer: number | null = null;
+let pollIntervalMs = 0;
+let pollGen = 0;
 let inFlightPoll = false;
 let isMonitorMode = false;
+let actionNotice: string | null = null;
 
 function esc(s: string): string {
   return s
@@ -120,83 +111,150 @@ function kindIcon(kind: string): string {
 function resolveFileUri(cwd: string, relOrAbs: string): string | null {
   if (!relOrAbs) return null;
   const full = relOrAbs.startsWith('/') ? relOrAbs : `${cwd.replace(/\/$/, '')}/${relOrAbs}`;
-  return `file://${encodeURI(full)}`;
+  const encoded = full.split('/').map((seg) => encodeURIComponent(seg)).join('/');
+  return `file://${encoded}`;
 }
 
 async function openFileInPane(uri: string): Promise<void> {
   try {
-    await app.request(
+    const res = await app.request(
       {
         method: 'com.google.antigravity/toggle-aux-pane',
         params: { tabType: 'fileView', uri },
       },
       z.object({ isError: z.boolean().optional() }).passthrough(),
     );
-  } catch {
-    // Ignore on hosts without aux-pane support
+    if (res?.isError) {
+      actionNotice = 'Could not open file in side pane.';
+      render();
+    }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (!msg.includes('-32601')) {
+      actionNotice = `Open file failed: ${msg}`;
+      render();
+    }
   }
 }
 
 async function cancelRun(runId: string): Promise<void> {
   try {
-    await app.callServerTool({
+    const res = await app.callServerTool({
       name: 'astra_app_cancel',
       arguments: { run_id: runId },
     });
-    await pollSnapshot();
-  } catch {
-    // Best-effort cancel
-  }
-}
-
-async function pollSnapshot(): Promise<void> {
-  if (inFlightPoll) return;
-  inFlightPoll = true;
-  try {
-    const args: Record<string, string> = {};
-    if (lockedRunId) args.run_id = lockedRunId;
-    else if (pendingCwdHint) args.cwd = pendingCwdHint;
-
-    const res = await app.callServerTool({
-      name: 'astra_app_snapshot',
-      arguments: args,
-    });
-    const sc = (res as { structuredContent?: { runs?: RunSummary[]; active_run?: RunData | null } }).structuredContent;
-    if (sc) {
-      if (Array.isArray(sc.runs)) allRuns = sc.runs;
-      if (sc.active_run) {
-        currentRun = sc.active_run;
-        if (!lockedRunId && pendingCwdHint) {
-          lockedRunId = sc.active_run.run_id;
-        }
-      }
+    if ((res as { isError?: boolean }).isError) {
+      actionNotice = 'Cancel request failed.';
       render();
-      const anyActive =
-        (currentRun && (currentRun.status === 'running' || currentRun.status === 'queued')) ||
-        (isMonitorMode && allRuns.some((r) => r.status === 'running' || r.status === 'queued'));
-      if (!anyActive && !pendingInputArgs) {
-        stopPolling();
-      }
+    } else {
+      actionNotice = null;
+      await pollSnapshot();
     }
-  } catch {
-    // Ignore transient poll errors
-  } finally {
-    inFlightPoll = false;
+  } catch (err) {
+    actionNotice = `Cancel failed: ${err instanceof Error ? err.message : String(err)}`;
+    render();
   }
 }
 
-function startPolling(): void {
-  if (pollTimer !== null) return;
+function schedulePolling(): void {
+  if (document.hidden) {
+    stopPolling();
+    return;
+  }
+  const activeRun =
+    currentRun && (currentRun.status === 'running' || currentRun.status === 'queued');
+  const anyMonitorActive =
+    isMonitorMode && allRuns.some((r) => r.status === 'running' || r.status === 'queued');
+
+  let desiredMs = 0;
+  if (activeRun || anyMonitorActive) {
+    desiredMs = 1400;
+  } else if (isMonitorMode) {
+    desiredMs = 5000;
+  }
+
+  if (desiredMs === 0) {
+    stopPolling();
+    return;
+  }
+  if (pollTimer !== null && pollIntervalMs === desiredMs) return;
+  stopPolling();
+  pollIntervalMs = desiredMs;
   pollTimer = window.setInterval(() => {
     void pollSnapshot();
-  }, 1200);
+  }, desiredMs);
 }
 
 function stopPolling(): void {
   if (pollTimer !== null) {
     window.clearInterval(pollTimer);
     pollTimer = null;
+    pollIntervalMs = 0;
   }
+}
+
+async function pollSnapshot(): Promise<void> {
+  if (inFlightPoll || document.hidden) return;
+  if (!isMonitorMode && !lockedRunId) return;
+  inFlightPoll = true;
+  const gen = pollGen;
+  try {
+    const args: Record<string, unknown> = { monitor: isMonitorMode };
+    if (lockedRunId) args.run_id = lockedRunId;
+
+    const res = await app.callServerTool({
+      name: 'astra_app_snapshot',
+      arguments: args,
+    });
+    if (gen !== pollGen) return; // Discard stale response after state transition
+    if ((res as { isError?: boolean }).isError) {
+      actionNotice = 'Snapshot refresh failed.';
+      render();
+      return;
+    }
+    const sc = (res as { structuredContent?: { runs?: RunSummary[]; active_run?: RunData | null } }).structuredContent;
+    if (sc) {
+      actionNotice = null;
+      if (Array.isArray(sc.runs)) allRuns = sc.runs;
+      if (sc.active_run) {
+        currentRun = sc.active_run;
+        lockedRunId = sc.active_run.run_id;
+      } else if (isMonitorMode) {
+        currentRun = null;
+      }
+      render();
+      schedulePolling();
+    }
+  } catch (err) {
+    if (gen === pollGen) {
+      actionNotice = `Refresh error: ${err instanceof Error ? err.message : String(err)}`;
+      render();
+    }
+  } finally {
+    inFlightPoll = false;
+  }
+}
+
+function captureUiState(): { openKeys: Set<string>; scrolls: Map<string, number> } {
+  const openKeys = new Set<string>();
+  root.querySelectorAll<HTMLDetailsElement>('details[data-key]').forEach((el) => {
+    if (el.open && el.dataset.key) openKeys.add(el.dataset.key);
+  });
+  const scrolls = new Map<string, number>();
+  root.querySelectorAll<HTMLElement>('[data-scroll-key]').forEach((el) => {
+    if (el.dataset.scrollKey) scrolls.set(el.dataset.scrollKey, el.scrollTop);
+  });
+  return { openKeys, scrolls };
+}
+
+function restoreUiState(state: { openKeys: Set<string>; scrolls: Map<string, number> }): void {
+  root.querySelectorAll<HTMLDetailsElement>('details[data-key]').forEach((el) => {
+    if (el.dataset.key && state.openKeys.has(el.dataset.key)) el.open = true;
+  });
+  root.querySelectorAll<HTMLElement>('[data-scroll-key]').forEach((el) => {
+    const pos = el.dataset.scrollKey ? state.scrolls.get(el.dataset.scrollKey) : undefined;
+    if (typeof pos === 'number') el.scrollTop = pos;
+  });
 }
 
 function renderEmpty(): void {
@@ -209,6 +267,7 @@ function renderEmpty(): void {
         </div>
         <button class="btn" id="refresh-btn">Refresh</button>
       </div>
+      ${actionNotice ? `<div class="notice">${esc(actionNotice)}</div>` : ''}
       <div class="empty">No Astra runs recorded in this server session yet.</div>
     </div>
   `;
@@ -220,7 +279,7 @@ function renderPending(): void {
   const model = typeof args.model === 'string' ? args.model : 'gpt-6.2-astra';
   const sandbox = typeof args.sandbox === 'string' ? args.sandbox : 'workspace-write';
   const cwd = typeof args.cwd === 'string' ? args.cwd : '';
-  const prompt = typeof args.prompt === 'string' ? args.prompt.split('\n')[0].slice(0, 180) : 'Starting Astra run…';
+  const prompt = typeof args.prompt === 'string' ? args.prompt.split('\n')[0].slice(0, 180) : 'Running Astra…';
 
   root.innerHTML = `
     <div class="card">
@@ -231,7 +290,7 @@ function renderPending(): void {
           <span class="pill">${esc(model)}</span>
           <span class="pill">${esc(sandbox)}</span>
         </div>
-        <span class="meta">connecting to stream…</span>
+        <span class="meta">executing…</span>
       </div>
       ${cwd ? `<div class="subline">cwd: <code>${esc(cwd)}</code></div>` : ''}
       <div class="prompt-preview">${esc(prompt)}</div>
@@ -249,6 +308,7 @@ function render(): void {
     return;
   }
 
+  const prevUi = captureUiState();
   const run = currentRun;
   const stCls = statusClass(run.status);
   const isRunning = run.status === 'running' || run.status === 'queued';
@@ -258,7 +318,7 @@ function render(): void {
     : '';
 
   const runsBar =
-    allRuns.length > 1
+    isMonitorMode && allRuns.length > 1
       ? `<div class="run-tabs">
           ${allRuns
             .slice(0, 8)
@@ -278,12 +338,12 @@ function render(): void {
   const timelineHtml = timeline.length
     ? `<div class="section">
         <div class="sec-title">Activity Timeline (${timeline.length}${run.total_commands ? ` · ${run.total_commands} cmds` : ''})</div>
-        <div class="timeline">
+        <div class="timeline" data-scroll-key="timeline">
           ${timeline
             .map((ev) => {
               const evCls = ev.status === 'failed' ? 'err' : ev.status === 'in_progress' ? 'run' : '';
               const detailBlock = ev.detail
-                ? `<details class="ev-detail"><summary>output</summary><pre>${esc(ev.detail)}</pre></details>`
+                ? `<details class="ev-detail" data-key="ev-${ev.seq}"><summary>output</summary><pre>${esc(ev.detail)}</pre></details>`
                 : '';
               const exitTag =
                 typeof ev.exit_code === 'number'
@@ -323,7 +383,7 @@ function render(): void {
 
   const diffHtml = run.git_diff_stat
     ? `<div class="section">
-        <details open>
+        <details data-key="diff" open>
           <summary class="sec-title">Git Diff Stat</summary>
           <pre class="code-box">${esc(run.git_diff_stat)}</pre>
         </details>
@@ -350,9 +410,9 @@ function render(): void {
 
   const finalHtml = run.final_message
     ? `<div class="section">
-        <details ${isRunning ? '' : 'open'}>
+        <details data-key="response" ${isRunning ? '' : 'open'}>
           <summary class="sec-title">Astra Response</summary>
-          <pre class="response-box">${esc(run.final_message)}</pre>
+          <pre class="response-box" data-scroll-key="response">${esc(run.final_message)}</pre>
         </details>
       </div>`
     : '';
@@ -373,6 +433,7 @@ function render(): void {
           ${isRunning ? `<button class="btn danger" id="cancel-btn">Cancel</button>` : `<button class="btn" id="refresh-btn">Refresh</button>`}
         </div>
       </div>
+      ${actionNotice ? `<div class="notice">${esc(actionNotice)}</div>` : ''}
       <div class="subline">cwd: <code>${esc(run.cwd)}</code>${run.active_command ? ` · running: <code>${esc(run.active_command.slice(0, 80))}</code>` : ''}</div>
       ${run.prompt_preview ? `<div class="prompt-preview">${esc(run.prompt_preview)}</div>` : ''}
       ${todoHtml}
@@ -384,10 +445,13 @@ function render(): void {
     </div>
   `;
 
+  restoreUiState(prevUi);
+
   document.getElementById('cancel-btn')?.addEventListener('click', () => void cancelRun(run.run_id));
   document.getElementById('refresh-btn')?.addEventListener('click', () => void pollSnapshot());
   root.querySelectorAll<HTMLButtonElement>('[data-run-id]').forEach((btn) => {
     btn.addEventListener('click', () => {
+      pollGen++;
       lockedRunId = btn.dataset.runId || null;
       void pollSnapshot();
     });
@@ -402,19 +466,23 @@ function render(): void {
 
 // Register handlers BEFORE connect() so no host notification is missed
 app.ontoolinput = ({ arguments: args }) => {
+  pollGen++;
   pendingInputArgs = (args || {}) as Record<string, unknown>;
-  if (typeof pendingInputArgs.run_id === 'string') {
-    lockedRunId = pendingInputArgs.run_id;
-  } else if (typeof pendingInputArgs.cwd === 'string') {
-    pendingCwdHint = pendingInputArgs.cwd;
+  if (typeof pendingInputArgs.run_id === 'string' && pendingInputArgs.run_id.trim()) {
+    lockedRunId = pendingInputArgs.run_id.trim();
+    render();
+    schedulePolling();
+    void pollSnapshot();
+  } else {
+    // Stay pending until ontoolresult provides the authoritative run_id
+    render();
   }
-  render();
-  startPolling();
-  void pollSnapshot();
 };
 
 app.ontoolresult = (result) => {
+  pollGen++;
   pendingInputArgs = null;
+  actionNotice = null;
   const sc = (result as { structuredContent?: Record<string, unknown> }).structuredContent;
   if (sc) {
     if (sc.mode === 'monitor') {
@@ -423,22 +491,14 @@ app.ontoolresult = (result) => {
       currentRun = (sc.active_run as RunData | null) || null;
       lockedRunId = currentRun?.run_id || null;
       render();
-      if (allRuns.some((r) => r.status === 'running' || r.status === 'queued')) {
-        startPolling();
-      } else {
-        stopPolling();
-      }
+      schedulePolling();
       return;
     }
     if (typeof sc.run_id === 'string') {
       currentRun = sc as unknown as RunData;
       lockedRunId = currentRun.run_id;
       render();
-      if (currentRun.status === 'running' || currentRun.status === 'queued') {
-        startPolling();
-      } else {
-        stopPolling();
-      }
+      schedulePolling();
       return;
     }
   }
@@ -447,14 +507,34 @@ app.ontoolresult = (result) => {
 };
 
 app.ontoolcancelled = () => {
+  pollGen++;
   pendingInputArgs = null;
-  void pollSnapshot();
+  if (lockedRunId || isMonitorMode) {
+    void pollSnapshot();
+  } else {
+    stopPolling();
+    render();
+  }
+};
+
+app.onteardown = async () => {
+  stopPolling();
+  return {};
 };
 
 app.onhostcontextchanged = (ctx) => {
   if (ctx.theme) applyDocumentTheme(ctx.theme);
   if (ctx.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
 };
+
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) {
+    stopPolling();
+  } else {
+    schedulePolling();
+    if (isMonitorMode || lockedRunId) void pollSnapshot();
+  }
+});
 
 async function init(): Promise<void> {
   await app.connect();
