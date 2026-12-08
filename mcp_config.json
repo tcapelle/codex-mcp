@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "astra-executor-codex": {
+      "command": "python3",
+      "args": [
+        "${PLUGIN_ROOT}/server/astra_mcp_server.py"
+      ],
+      "cwd": "${PLUGIN_ROOT}",
+      "env": {
+        "ASTRA_DEFAULT_MODEL": "gpt-6.2-astra",
+        "PYTHONUNBUFFERED": "1"
+      }
+    }
+  }
+}
