@@ -1,0 +1,14 @@
+[project]
+name = "codex-mcp"
+version = "1.1.0"
+description = "Hardened zero-dependency MCP stdio bridge and Antigravity plugin pairing Gemini 4 with OpenAI Astra via Codex CLI"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.9"
+dependencies = []
+
+[project.urls]
+Repository = "https://github.com/tcapelle/codex-mcp"
+
+[tool.uv]
+package = false

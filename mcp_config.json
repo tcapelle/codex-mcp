@@ -1,8 +1,14 @@
 {
   "mcpServers": {
     "astra-executor-codex": {
-      "command": "python3",
+      "command": "uv",
       "args": [
+        "run",
+        "--quiet",
+        "--frozen",
+        "--project",
+        "${PLUGIN_ROOT}",
+        "python",
         "${PLUGIN_ROOT}/server/astra_mcp_server.py"
       ],
       "cwd": "${PLUGIN_ROOT}",

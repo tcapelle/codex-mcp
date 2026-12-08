@@ -6,12 +6,12 @@ Global Antigravity plugin and hardened zero-dependency Python MCP stdio bridge t
 
 ## Installation (Antigravity Global Plugin)
 
-1. Ensure OpenAI Codex CLI (`codex`) is installed on your `PATH` (or `~/.local/bin/codex`) and authenticated (`codex login`).
+1. Ensure [uv](https://docs.astral.sh/uv/) and OpenAI Codex CLI (`codex`) are installed on your `PATH` (e.g. `~/.local/bin`) and Codex is authenticated (`codex login`).
 2. Clone into Antigravity's global plugins directory:
    ```bash
    git clone https://github.com/tcapelle/codex-mcp.git ~/.gemini/config/plugins/astra-executor
    ```
-3. Antigravity automatically discovers the plugin (`astra-executor`). On first use, approve `astra_execute` once from a main chat session (select **Always allow** if desired) so background `astra-executor` subagents can run without permission-prompt timeouts.
+3. Antigravity automatically discovers the plugin (`astra-executor`) and launches the MCP server via `uv run --quiet --frozen --project ${PLUGIN_ROOT} python ${PLUGIN_ROOT}/server/astra_mcp_server.py`. On first use, approve `astra_execute` once from a main chat session (select **Always allow** if desired) so background `astra-executor` subagents can run without permission-prompt timeouts.
 
 ## Components
 
@@ -42,8 +42,10 @@ Global Antigravity plugin and hardened zero-dependency Python MCP stdio bridge t
 | `ASTRA_MAX_CONCURRENT_RUNS` | `4` | Maximum concurrent Codex subprocesses. |
 | `ASTRA_IGNORE_USER_CONFIG` | `0` | Set to `1` to pass `--ignore-user-config` to Codex for stricter isolation. |
 
-## Tests
+## Development & Tests
+
+Managed with [`uv`](https://docs.astral.sh/uv/) via `pyproject.toml` and `uv.lock`:
 
 ```bash
-python3 -m unittest discover -s tests -v
+uv run python -m unittest discover -s tests -v
 ```
