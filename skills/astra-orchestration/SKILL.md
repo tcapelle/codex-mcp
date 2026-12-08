@@ -24,6 +24,8 @@ Pick the cleanest mechanism for the task:
 2. **Direct MCP calls (`astra_execute` / `astra_reply`) — Lowest latency for tight single-threaded loops**
    - Call `astra_execute(prompt=..., cwd=<abs-workspace-path>, sandbox="workspace-write")` directly from Gemini 4 (omit `model` to use `ASTRA_DEFAULT_MODEL` unless overriding).
    - Send review feedback or failing test output back on the same thread with `astra_reply(session_id=..., prompt=...)`.
+   - For long-running tasks (>150s) or when you want to inspect incremental progress mid-flight, use `astra_start` → `astra_status(run_id=..., wait_seconds=20, since_seq=...)` (and `astra_cancel` if Astra goes off track).
+   - Every run renders an interactive **Astra Run Card** inline in Antigravity, and you can open the persistent **Astra Monitor** side-pane tab via `open_astra_monitor`.
 3. **Programmatic fan-out (`run_workflow`) — Large multi-module pipelines**
    - Use `agent(..., type_name="astra-executor", workspace="share")` inside `parallel(...)` or `pipeline(...)` when fanning out across many files or modules.
 

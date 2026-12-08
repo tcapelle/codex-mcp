@@ -1,7 +1,7 @@
 {
   "name": "astra-executor",
   "displayName": "Astra Executor (Gemini 4 + OpenAI Astra)",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Use Gemini 4 as planner/orchestrator and delegate code execution to OpenAI Astra (gpt-6.2-astra) via a hardened local Codex CLI MCP bridge.",
   "repository": "https://github.com/tcapelle/codex-mcp",
   "suggestedPrompts": [

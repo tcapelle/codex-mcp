@@ -15,12 +15,14 @@ Global Antigravity plugin and hardened zero-dependency Python MCP stdio bridge t
 
 ## Components
 
-- **MCP Server (`server/astra_mcp_server.py`)**: Zero-dependency Python 3 stdio MCP server (protocol `2025-06-18` default, also supports `2025-03-26` and `2024-11-05`) exposing:
-  - `astra_execute`: Runs a new Astra task via `codex exec --json`, registers the returned `session_id` with its validated workspace and sandbox policy, and returns a structured execution report.
-  - `astra_reply`: Continues a **bridge-issued** `session_id` via `codex exec -C <cwd> -s <sandbox> resume --json`, strictly re-enforcing the original workspace/sandbox policy and serializing concurrent replies per session.
-  - `astra_health`: Verifies `codex` binary executability, `--version` exit status, active guardrails, and configured default model.
+- **MCP Server (`server/astra_mcp_server.py`)**: Zero-dependency Python 3 stdio MCP server (protocol `2025-06-18` default, plus `2024-11-05`) exposing:
+  - `astra_execute` / `astra_reply`: Synchronous Astra turns streaming live MCP `notifications/progress` and returning both Markdown (`content`) and typed JSON (`structuredContent`) with reasoning highlights, command logs (including failed stdout/stderr tails), file changes, and `git diff --stat`.
+  - `astra_start` / `astra_status` / `astra_cancel`: Non-blocking background execution for long tasks (>150s) with incremental event polling (`since_seq`, `wait_seconds`) and instant process-group cancellation.
+  - `open_astra_monitor`: Opens the persistent **Astra Monitor** dashboard in Antigravity's side pane (`aux_pane`) or sidebar (`global`).
+  - `astra_health`: Verifies `codex` binary executability, `--version` exit status, active runs, and guardrails.
+- **Interactive MCP App UI (`ui/astra_app.html`, source in `ui/src/app.ts`)**: Self-contained `@modelcontextprotocol/ext-apps` HTML resource (`ui://astra-executor/app.html`) that replaces raw JSON tool blobs with a live-updating Astra activity timeline, token/cache meter, collapsible command output, clickable file chips (opening directly in Antigravity's side pane), and a Cancel button.
 - **Custom Subagent (`agents/astra-executor.md`)**: Delegate-only background subagent (`subagent: true`, `mainAgent: false`, `model: flash`, `inheritMcp: true`) for parallel or isolated (`Workspace: "share"` / `"branch"`) execution.
-- **Skill (`skills/astra-orchestration/SKILL.md`)**: Teaches Gemini 4 the 4-phase Plan → Delegate → Review → Integrate workflow.
+- **Skill (`skills/astra-orchestration/SKILL.md`)**: Teaches Gemini 4 the 4-phase Plan → Delegate → Review → Integrate workflow with simplicity and anti-test-spiral review checks.
 
 ## Security & Reliability Guardrails
 
