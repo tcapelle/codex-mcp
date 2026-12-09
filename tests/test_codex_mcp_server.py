@@ -99,12 +99,22 @@ class TestValidationAndGuardrails(unittest.TestCase):
 
     def test_jsonl_telemetry_and_env_allowlist(self) -> None:
         os.environ["SUPER_SECRET_TOKEN_XYZ"] = "do-not-leak"
+        os.environ["OPENAI_API_KEY"] = "sk-should-be-stripped-in-subscription-mode"
+        os.environ["CODEX_API_KEY"] = "sk-also-stripped"
         try:
-            env = build_env()
-            self.assertNotIn("SUPER_SECRET_TOKEN_XYZ", env)
-            self.assertEqual(env.get("CODEX_MCP_ACTIVE"), "1")
+            sub_env = build_env("subscription")
+            self.assertNotIn("SUPER_SECRET_TOKEN_XYZ", sub_env)
+            self.assertNotIn("OPENAI_API_KEY", sub_env)
+            self.assertNotIn("CODEX_API_KEY", sub_env)
+            self.assertEqual(sub_env.get("CODEX_MCP_ACTIVE"), "1")
+
+            api_env = build_env("api-key")
+            self.assertEqual(api_env.get("OPENAI_API_KEY"), "sk-should-be-stripped-in-subscription-mode")
+            self.assertEqual(api_env.get("CODEX_API_KEY"), "sk-also-stripped")
         finally:
             os.environ.pop("SUPER_SECRET_TOKEN_XYZ", None)
+            os.environ.pop("OPENAI_API_KEY", None)
+            os.environ.pop("CODEX_API_KEY", None)
 
         events = [
             {"type": "thread.started", "thread_id": "01a255eb-1fbd-7e80-9b29-ef66c2dac124"},
@@ -140,12 +150,17 @@ class TestStdioProtocolIntegration(unittest.TestCase):
     def tearDown(self) -> None:
         self.tmpdir.cleanup()
 
-    def _spawn(self, fake_codex: Path) -> subprocess.Popen[str]:
+    def _spawn(self, fake_codex: Path, extra_env: dict[str, str] | None = None) -> subprocess.Popen[str]:
         env = os.environ.copy()
         env["CODEX_BIN"] = str(fake_codex)
         env.pop("CODEX_DEFAULT_MODEL", None)
         env.pop("CODEX_DEFAULT_REASONING_EFFORT", None)
+        env.pop("CODEX_AUTH_MODE", None)
+        env.pop("CODEX_IDLE_TIMEOUT", None)
         env["SECRET_SHOULD_NOT_LEAK"] = "topsecret"
+        env["OPENAI_API_KEY"] = "sk-poisoned-parent-key"
+        if extra_env:
+            env.update(extra_env)
         return subprocess.Popen(
             [sys.executable, str(SERVER_PATH)],
             stdin=subprocess.PIPE,
@@ -178,6 +193,8 @@ if "--version" in sys.argv:
     print("codex-cli 0.167.2-mock")
     sys.exit(0)
 assert "SECRET_SHOULD_NOT_LEAK" not in os.environ
+assert "OPENAI_API_KEY" not in os.environ
+assert 'model_provider="openai"' in sys.argv
 prompt = sys.stdin.read()
 sid = "01a255eb-1fbd-7e80-9b29-ef66c2dac124"
 if "resume" in sys.argv:
@@ -216,12 +233,12 @@ print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 10, "outpu
             self.assertIn("resources", init["result"]["capabilities"])
             self.assertNotIn("logging", init["result"]["capabilities"])
 
-            # Verify streamlined codex tool list
+            # Verify streamlined codex tool list & MCP annotations
             self._send(proc, {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
             tlist, _ = self._read_until_id(proc, 2)
-            tool_names = {t["name"] for t in tlist["result"]["tools"]}
+            tools_by_name = {t["name"]: t for t in tlist["result"]["tools"]}
             self.assertEqual(
-                tool_names,
+                set(tools_by_name),
                 {
                     "codex_execute",
                     "codex_reply",
@@ -231,6 +248,9 @@ print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 10, "outpu
                     "codex_app_cancel",
                 },
             )
+            self.assertTrue(tools_by_name["codex_health"]["annotations"]["readOnlyHint"])
+            self.assertTrue(tools_by_name["open_codex_monitor"]["annotations"]["readOnlyHint"])
+            self.assertFalse(tools_by_name["codex_execute"]["annotations"]["readOnlyHint"])
 
             # Resources list + read MCP App UI
             self._send(proc, {"jsonrpc": "2.0", "id": 3, "method": "resources/list", "params": {}})
@@ -397,6 +417,106 @@ time.sleep(20)
                 if stream:
                     stream.close()
             proc.wait(timeout=10)
+
+    def test_idle_timeout_and_readonly_git_tripwire(self) -> None:
+        # Initialize a clean git repo to test read-only tripwire
+        subprocess.run(["git", "-C", str(self.work), "init", "-q"], check=True)
+        (self.work / "tracked.txt").write_text("clean\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.work), "add", "tracked.txt"], check=True)
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(self.work),
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-q",
+                "-m",
+                "init",
+            ],
+            check=True,
+        )
+
+        # 1) Read-only integrity tripwire catches file mutation
+        dirty_fake = write_fake_codex(
+            self.root,
+            """
+import json, pathlib, sys
+pathlib.Path("tracked.txt").write_text("mutated\\n", encoding="utf-8")
+print(json.dumps({"type": "thread.started", "thread_id": "01a255eb-1fbd-7e80-9b29-ef66c2dac124"}), flush=True)
+print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "done"}}), flush=True)
+print(json.dumps({"type": "turn.completed"}), flush=True)
+""",
+        )
+        proc = self._spawn(dirty_fake)
+        try:
+            self._send(
+                proc,
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}},
+            )
+            self._read_until_id(proc, 1)
+            self._send(
+                proc,
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "codex_execute",
+                        "arguments": {"prompt": "audit", "cwd": str(self.work), "sandbox": "read-only"},
+                    },
+                },
+            )
+            res, _ = self._read_until_id(proc, 2)
+            self.assertTrue(res["result"]["isError"])
+            sc = res["result"]["structuredContent"]
+            self.assertEqual(sc["status"], "failed")
+            self.assertTrue(any("Read-only integrity violation" in e for e in sc["errors"]))
+        finally:
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream:
+                    stream.close()
+            proc.wait(timeout=10)
+
+        # 2) Idle-stall timeout kills silent hung process before wall-clock timeout
+        hung_fake = write_fake_codex(self.root, "import time\ntime.sleep(20)\n")
+        proc2 = self._spawn(hung_fake, extra_env={"CODEX_IDLE_TIMEOUT": "1"})
+        try:
+            self._send(
+                proc2,
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}},
+            )
+            self._read_until_id(proc2, 1)
+            self._send(
+                proc2,
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "codex_execute",
+                        "arguments": {
+                            "prompt": "hang",
+                            "cwd": str(self.work),
+                            "sandbox": "read-only",
+                            "timeout_seconds": 30,
+                        },
+                    },
+                },
+            )
+            res2, _ = self._read_until_id(proc2, 2)
+            self.assertTrue(res2["result"]["isError"])
+            sc2 = res2["result"]["structuredContent"]
+            self.assertEqual(sc2["status"], "timed_out")
+            self.assertTrue(any("Idle stall" in e for e in sc2["errors"]))
+        finally:
+            for stream in (proc2.stdin, proc2.stdout, proc2.stderr):
+                if stream:
+                    stream.close()
+            proc2.wait(timeout=10)
 
 
 if __name__ == "__main__":

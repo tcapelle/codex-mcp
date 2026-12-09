@@ -18,8 +18,10 @@ from .config import (
     SUPPORTED_PROTOCOL_VERSIONS,
     ServerConfig,
     build_env,
+    inspect_codex_auth,
     parse_allowed_roots,
     resolve_codex_bin,
+    stripped_api_env_vars,
 )
 from .events import format_run_markdown
 from .runner import (
@@ -41,6 +43,11 @@ MONITOR_UI_META = {
     },
 }
 APP_ONLY_META = {"ui": {"visibility": ["app"]}}
+
+
+READ_ONLY_ANNOTATIONS = {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False}
+EXEC_ANNOTATIONS = {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": True}
+LOCAL_WRITE_ANNOTATIONS = {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False}
 
 
 def build_tool_definitions(config: ServerConfig) -> list[dict[str, Any]]:
@@ -66,6 +73,7 @@ def build_tool_definitions(config: ServerConfig) -> list[dict[str, Any]]:
                 "session_id, and structuredContent."
             ),
             "_meta": INLINE_UI_META,
+            "annotations": EXEC_ANNOTATIONS,
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -105,6 +113,7 @@ def build_tool_definitions(config: ServerConfig) -> list[dict[str, Any]]:
                 "Continue a bridge-issued Codex session by session_id, enforcing its bound workspace and sandbox."
             ),
             "_meta": INLINE_UI_META,
+            "annotations": EXEC_ANNOTATIONS,
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -129,6 +138,7 @@ def build_tool_definitions(config: ServerConfig) -> list[dict[str, Any]]:
             "title": "Codex Monitor",
             "description": "Open the interactive Codex Monitor UI showing active and recent Codex runs, live commands, and diffs.",
             "_meta": MONITOR_UI_META,
+            "annotations": READ_ONLY_ANNOTATIONS,
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -139,13 +149,15 @@ def build_tool_definitions(config: ServerConfig) -> list[dict[str, Any]]:
         {
             "name": "codex_health",
             "title": "Codex Health Check",
-            "description": "Verify local Codex CLI executability, version, active runs, and guardrails.",
+            "description": "Verify local Codex CLI executability, version, subscription auth, active runs, and guardrails.",
+            "annotations": READ_ONLY_ANNOTATIONS,
             "inputSchema": {"type": "object", "properties": {}},
         },
         {
             "name": "codex_app_snapshot",
             "description": "App-only live snapshot poller for the Codex Executor UI.",
             "_meta": APP_ONLY_META,
+            "annotations": READ_ONLY_ANNOTATIONS,
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -158,6 +170,7 @@ def build_tool_definitions(config: ServerConfig) -> list[dict[str, Any]]:
             "name": "codex_app_cancel",
             "description": "App-only cancel button handler for the Codex Executor UI.",
             "_meta": APP_ONLY_META,
+            "annotations": LOCAL_WRITE_ANNOTATIONS,
             "inputSchema": {
                 "type": "object",
                 "properties": {"run_id": {"type": "string"}},
@@ -370,6 +383,8 @@ class McpServer:
 
         allowed_roots, roots_err = parse_allowed_roots()
         recursion_blocked = os.environ.get(RECURSION_ENV_VAR) == "1"
+        sub_ok, sub_note = inspect_codex_auth()
+        stripped_vars = stripped_api_env_vars() if self.config.auth_mode == "subscription" else []
         healthy = executable and version_ok and roots_err is None and not recursion_blocked
         info = {
             "healthy": healthy,
@@ -380,8 +395,13 @@ class McpServer:
             "codex_version": version,
             "configured_default_model": self.config.default_model,
             "configured_default_reasoning_effort": self.config.default_reasoning_effort,
+            "auth_mode": self.config.auth_mode,
+            "subscription_auth_ok": sub_ok,
+            "subscription_auth_note": sub_note,
+            "stripped_api_env_vars": stripped_vars,
             "default_timeout_seconds": self.config.default_timeout,
             "max_timeout_seconds": self.config.max_timeout,
+            "idle_timeout_seconds": self.config.idle_timeout,
             "max_concurrent_runs": self.config.max_concurrent_runs,
             "active_runs": self.state.active_run_count(),
             "ignore_user_config": self.config.ignore_user_config,

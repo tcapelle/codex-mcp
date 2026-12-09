@@ -179,7 +179,9 @@ def terminate_process_group(proc: subprocess.Popen[bytes]) -> None:
             pass
 
 
-def _drain_stdout(pipe: Any, acc: StreamEventAccumulator) -> None:
+def _drain_stdout(
+    pipe: Any, acc: StreamEventAccumulator, on_activity: Callable[[], None] | None = None
+) -> None:
     total_bytes = 0
     truncated = False
     buf = bytearray()
@@ -189,6 +191,8 @@ def _drain_stdout(pipe: Any, acc: StreamEventAccumulator) -> None:
             chunk = reader(8192)
             if not chunk:
                 break
+            if on_activity is not None:
+                on_activity()
             if total_bytes < MAX_STDOUT_BYTES:
                 keep = chunk[: MAX_STDOUT_BYTES - total_bytes]
                 total_bytes += len(keep)
@@ -224,7 +228,9 @@ def _drain_stdout(pipe: Any, acc: StreamEventAccumulator) -> None:
             pass
 
 
-def _drain_stderr(pipe: Any, out: dict[str, Any]) -> None:
+def _drain_stderr(
+    pipe: Any, out: dict[str, Any], on_activity: Callable[[], None] | None = None
+) -> None:
     buf = bytearray()
     truncated = False
     try:
@@ -232,6 +238,8 @@ def _drain_stderr(pipe: Any, out: dict[str, Any]) -> None:
             chunk = pipe.read(4096)
             if not chunk:
                 break
+            if on_activity is not None:
+                on_activity()
             if len(buf) < MAX_STDERR_BYTES:
                 keep = chunk[: MAX_STDERR_BYTES - len(buf)]
                 buf.extend(keep)
@@ -248,27 +256,37 @@ def _drain_stderr(pipe: Any, out: dict[str, Any]) -> None:
     out["truncated"] = truncated
 
 
-def _git_diff_stat(cwd: str) -> str | None:
+def _git_status_short(cwd: str) -> str | None:
     git_bin = shutil.which("git", path=augmented_path())
     if not git_bin:
         return None
-    env = build_env()
     try:
         proc = subprocess.run(
             [git_bin, "-C", cwd, "status", "--short"],
             text=True,
             capture_output=True,
-            env=env,
+            env=build_env(),
             timeout=5,
         )
-        if proc.returncode != 0:
-            return None
-        status_lines = [ln for ln in proc.stdout.splitlines() if ln.strip()]
+        return proc.stdout if proc.returncode == 0 else None
+    except Exception:
+        return None
+
+
+def _git_diff_stat(cwd: str) -> str | None:
+    git_bin = shutil.which("git", path=augmented_path())
+    if not git_bin:
+        return None
+    status_out = _git_status_short(cwd)
+    if status_out is None:
+        return None
+    status_lines = [ln for ln in status_out.splitlines() if ln.strip()]
+    try:
         diff_proc = subprocess.run(
             [git_bin, "-C", cwd, "diff", "--stat"],
             text=True,
             capture_output=True,
-            env=env,
+            env=build_env(),
             timeout=5,
         )
         diff_stat = diff_proc.stdout.strip() if diff_proc.returncode == 0 else ""
@@ -291,6 +309,7 @@ def _build_codex_cmd(
     skip_git: bool,
     ignore_user_config: bool,
     effort_cfg: str | None,
+    auth_mode: str = "subscription",
     session_id: str | None = None,
 ) -> list[str]:
     cmd = [codex_bin, "exec", "-C", cwd, "-s", sandbox]
@@ -301,6 +320,8 @@ def _build_codex_cmd(
     if model is not None:
         cmd.extend(["-m", model])
     cmd.extend(["-c", 'approval_policy="never"', "--json"])
+    if auth_mode == "subscription":
+        cmd.extend(["-c", 'model_provider="openai"'])
     if skip_git:
         cmd.append("--skip-git-repo-check")
     if ignore_user_config:
@@ -432,6 +453,7 @@ def build_execute_spec(
         skip_git=common["skip_git"],
         ignore_user_config=config.ignore_user_config,
         effort_cfg=common["effort_cfg"],
+        auth_mode=config.auth_mode,
     )
     run = _make_run(
         kind="execute",
@@ -502,6 +524,7 @@ def build_reply_spec(
         skip_git=common["skip_git"],
         ignore_user_config=state.config.ignore_user_config,
         effort_cfg=common["effort_cfg"],
+        auth_mode=state.config.auth_mode,
         session_id=session_id,
     )
     run = _make_run(
@@ -556,23 +579,35 @@ def execute_run(
         proc: subprocess.Popen[bytes] | None = None
         stderr_box: dict[str, Any] = {"text": "", "truncated": False}
         timed_out = False
+        idle_timed_out = False
         cancelled = False
+        before_read_status = _git_status_short(run.cwd) if run.sandbox == "read-only" else None
+        idle_timeout = state.config.idle_timeout
 
         try:
             start_mono = time.monotonic()
+            last_activity = [start_mono]
+
+            def _touch_activity() -> None:
+                last_activity[0] = time.monotonic()
+
             proc = subprocess.Popen(
                 cmd,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 cwd=run.cwd,
-                env=build_env(),
+                env=build_env(state.config.auth_mode),
                 start_new_session=True,
             )
             run.mark_running(proc)
 
-            stdout_t = threading.Thread(target=_drain_stdout, args=(proc.stdout, run.acc), daemon=True)
-            stderr_t = threading.Thread(target=_drain_stderr, args=(proc.stderr, stderr_box), daemon=True)
+            stdout_t = threading.Thread(
+                target=_drain_stdout, args=(proc.stdout, run.acc, _touch_activity), daemon=True
+            )
+            stderr_t = threading.Thread(
+                target=_drain_stderr, args=(proc.stderr, stderr_box, _touch_activity), daemon=True
+            )
             stdout_t.start()
             stderr_t.start()
 
@@ -591,8 +626,13 @@ def execute_run(
                     break
                 if proc.poll() is not None:
                     break
-                if time.monotonic() >= deadline:
+                now = time.monotonic()
+                if now >= deadline:
                     timed_out = True
+                    terminate_process_group(proc)
+                    break
+                if idle_timeout > 0 and (now - last_activity[0]) >= idle_timeout:
+                    idle_timed_out = True
                     terminate_process_group(proc)
                     break
                 time.sleep(0.05)
@@ -614,9 +654,15 @@ def execute_run(
         finally:
             state.semaphore.release()
 
-        git_diff_stat = (
-            _git_diff_stat(run.cwd) if run.sandbox == "workspace-write" and not cancelled else None
-        )
+        read_only_violated = False
+        git_diff_stat: str | None = None
+        if run.sandbox == "workspace-write" and not cancelled:
+            git_diff_stat = _git_diff_stat(run.cwd)
+        elif run.sandbox == "read-only" and before_read_status is not None:
+            after_read_status = _git_status_short(run.cwd)
+            if after_read_status is not None and after_read_status != before_read_status:
+                read_only_violated = True
+                git_diff_stat = _git_diff_stat(run.cwd)
 
         snap = run.acc.snapshot()
         sid = snap["session_id"]
@@ -634,9 +680,15 @@ def execute_run(
         if cancelled:
             run.acc.add_error("Execution cancelled by client or server shutdown.")
             terminal_status = "cancelled"
+        elif idle_timed_out:
+            run.acc.add_error(f"Idle stall: no stdout/stderr output for {idle_timeout}s.")
+            terminal_status = "timed_out"
         elif timed_out:
             run.acc.add_error(f"Timed out after {run.timeout_seconds}s.")
             terminal_status = "timed_out"
+        elif read_only_violated:
+            run.acc.add_error("Read-only integrity violation: working tree changed during read-only run.")
+            terminal_status = "failed"
         elif (
             exit_code == 0
             and snap["turn_completed"]

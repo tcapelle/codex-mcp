@@ -42,7 +42,7 @@ Pick the cleanest mechanism for the task:
 ### Phase 2: Delegate to Codex
 - Send the Execution Brief to `codex-executor` (or directly via `codex_execute`).
 - Use `sandbox: "workspace-write"` for edits/tests, or `sandbox: "read-only"` for audits/second-opinion reviews.
-- Right-size `reasoning_effort`: the server defaults to `high` (good for non-trivial logic/debugging). Pass `reasoning_effort: "medium"` for straightforward edits, mechanical refactors, or quick `codex_reply` review fixes so Codex does not burn timeout budget overthinking simple changes.
+- Right-size `model` & `reasoning_effort`: the server defaults to `gpt-6.2-astra` at `high` (best for non-trivial logic, architecture, and hard debugging). For straightforward mechanical edits or quick `codex_reply` review/test-fix loops, pass `reasoning_effort: "medium"` and/or `model: "gpt-6.2-sol"` so Codex does not over-verify and burn the 150s timeout budget.
 - Keep every call scoped to finish well under `150s`; split larger tasks across sequential `codex_reply` turns or parallel `codex-executor` subagents instead of raising timeouts.
 
 ### Phase 3: Review & Verify (Gemini)

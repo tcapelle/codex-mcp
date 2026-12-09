@@ -55,7 +55,6 @@ ENV_ALLOWLIST = (
     "LC_CTYPE",
     "TMPDIR",
     "CODEX_HOME",
-    "OPENAI_API_KEY",
     "XDG_CONFIG_HOME",
     "XDG_CACHE_HOME",
     "XDG_DATA_HOME",
@@ -68,6 +67,9 @@ ENV_ALLOWLIST = (
     "https_proxy",
     "no_proxy",
 )
+
+API_KEY_ENV_VARS = ("OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL")
+ALLOWED_AUTH_MODES = ("subscription", "api-key")
 
 STANDARD_BIN_DIRS = (
     os.path.expanduser("~/.local/bin"),
@@ -96,8 +98,10 @@ def _parse_positive_int_env(
 class ServerConfig:
     default_model: str
     default_reasoning_effort: str
+    auth_mode: str
     default_timeout: int
     max_timeout: int
+    idle_timeout: int
     max_concurrent_runs: int
     ignore_user_config: bool
     app_html_path: Path
@@ -110,12 +114,17 @@ class ServerConfig:
         max_timeout = _parse_positive_int_env(
             "CODEX_MAX_TIMEOUT", 900, minimum=default_timeout, maximum=3600
         )
+        idle_timeout = _parse_positive_int_env(
+            "CODEX_IDLE_TIMEOUT", 120, minimum=0, maximum=3600
+        )
         max_concurrent = _parse_positive_int_env(
             "CODEX_MAX_CONCURRENT_RUNS", 8, minimum=1, maximum=32
         )
         model = os.environ.get("CODEX_DEFAULT_MODEL", "gpt-6.2-astra").strip() or "gpt-6.2-astra"
         raw_effort = os.environ.get("CODEX_DEFAULT_REASONING_EFFORT", "high").strip().lower()
         effort = raw_effort if raw_effort in REASONING_EFFORT_CONFIG else "high"
+        raw_auth = os.environ.get("CODEX_AUTH_MODE", "subscription").strip().lower()
+        auth_mode = raw_auth if raw_auth in ALLOWED_AUTH_MODES else "subscription"
         ignore_cfg = os.environ.get("CODEX_IGNORE_USER_CONFIG", "").strip().lower() in (
             "1",
             "true",
@@ -128,8 +137,10 @@ class ServerConfig:
         return cls(
             default_model=model,
             default_reasoning_effort=effort,
+            auth_mode=auth_mode,
             default_timeout=default_timeout,
             max_timeout=max_timeout,
+            idle_timeout=idle_timeout,
             max_concurrent_runs=max_concurrent,
             ignore_user_config=ignore_cfg,
             app_html_path=app_html,
@@ -152,8 +163,44 @@ def resolve_codex_bin() -> str | None:
     return shutil.which("codex", path=augmented_path())
 
 
-def build_env() -> dict[str, str]:
+def stripped_api_env_vars() -> list[str]:
+    """Return names (never values) of conflicting API-key env vars present in parent env."""
+    return [k for k in API_KEY_ENV_VARS if os.environ.get(k, "").strip()]
+
+
+def inspect_codex_auth() -> tuple[bool, str]:
+    """Check ~/.codex/auth.json for ChatGPT subscription OAuth tokens without exposing secrets."""
+    codex_home = os.environ.get("CODEX_HOME", "").strip()
+    auth_path = Path(os.path.expanduser(codex_home)) / "auth.json" if codex_home else Path.home() / ".codex" / "auth.json"
+    if not auth_path.is_file():
+        return False, f"missing {auth_path} (run: codex login)"
+    try:
+        import json
+
+        doc = json.loads(auth_path.read_text(encoding="utf-8"))
+    except Exception:
+        return False, f"unreadable {auth_path} (run: codex login)"
+    if not isinstance(doc, dict):
+        return False, f"invalid {auth_path} (run: codex login)"
+    mode = str(doc.get("auth_mode") or "").strip().lower()
+    tokens = doc.get("tokens")
+    has_tokens = isinstance(tokens, dict) and bool(
+        str(tokens.get("access_token") or "").strip()
+        or str(tokens.get("refresh_token") or "").strip()
+    )
+    if mode in ("apikey", "api_key", "api-key"):
+        return False, f"{auth_path} is in apikey mode (run: codex login for ChatGPT subscription)"
+    if mode == "chatgpt" or has_tokens:
+        return True, f"verified ({mode or 'oauth'} OAuth, {auth_path})"
+    return False, f"no ChatGPT OAuth tokens in {auth_path} (run: codex login)"
+
+
+def build_env(auth_mode: str = "subscription") -> dict[str, str]:
     env = {k: os.environ[k] for k in ENV_ALLOWLIST if k in os.environ}
+    if auth_mode == "api-key":
+        for k in API_KEY_ENV_VARS:
+            if k in os.environ:
+                env[k] = os.environ[k]
     env["PATH"] = augmented_path(env.get("PATH", ""))
     env["NO_COLOR"] = "1"
     env[RECURSION_ENV_VAR] = "1"
