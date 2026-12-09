@@ -541,6 +541,23 @@ def build_reply_spec(
     return run, cmd, record, None
 
 
+def _format_exec_prompt(prompt: str, sandbox: str, is_reply: bool) -> str:
+    cleaned = prompt.strip()
+    if is_reply:
+        return cleaned
+    if sandbox == "read-only":
+        guard = (
+            "[Targeted executor (read-only): work from the provided files/context without broad repo scans, "
+            "do not edit files, and report findings concisely.]"
+        )
+    else:
+        guard = (
+            "[Targeted executor (workspace-write): work from the provided files/context without broad repo scans, "
+            "keep diffs minimal and idiomatic, run only targeted checks, and stop after 2 failed fix attempts on a blocker.]"
+        )
+    return f"{guard}\n\n{cleaned}"
+
+
 def execute_run(
     state: BridgeState,
     run: RunState,
@@ -612,8 +629,9 @@ def execute_run(
             stderr_t.start()
 
             assert proc.stdin is not None
+            wire_prompt = _format_exec_prompt(prompt, run.sandbox, is_reply=(run.kind == "reply"))
             try:
-                proc.stdin.write(prompt.encode("utf-8"))
+                proc.stdin.write(wire_prompt.encode("utf-8"))
                 proc.stdin.close()
             except BrokenPipeError:
                 pass

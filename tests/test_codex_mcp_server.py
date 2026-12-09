@@ -289,7 +289,8 @@ print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 10, "outpu
             self.assertTrue(any(n.get("method") == "notifications/progress" for n in notes))
             sc = ex["result"]["structuredContent"]
             self.assertEqual(sc["status"], "success")
-            self.assertEqual(sc["final_message"], "EXEC:hello")
+            self.assertIn("Targeted executor (read-only)", sc["final_message"])
+            self.assertTrue(sc["final_message"].endswith("hello"))
             self.assertEqual(sc["total_commands"], 1)
 
             # Stateful reply on bound session
