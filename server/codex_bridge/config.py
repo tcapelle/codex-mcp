@@ -111,7 +111,7 @@ class ServerConfig:
             "CODEX_MAX_TIMEOUT", 900, minimum=default_timeout, maximum=3600
         )
         max_concurrent = _parse_positive_int_env(
-            "CODEX_MAX_CONCURRENT_RUNS", 4, minimum=1, maximum=32
+            "CODEX_MAX_CONCURRENT_RUNS", 8, minimum=1, maximum=32
         )
         model = os.environ.get("CODEX_DEFAULT_MODEL", "gpt-6.2-astra").strip() or "gpt-6.2-astra"
         raw_effort = os.environ.get("CODEX_DEFAULT_REASONING_EFFORT", "high").strip().lower()
