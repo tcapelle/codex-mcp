@@ -205,7 +205,7 @@ const html = `<!doctype html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>Astra Executor Monitor</title>
+<title>Codex Executor Monitor</title>
 <style>${css}</style>
 </head>
 <body>
@@ -215,6 +215,6 @@ const html = `<!doctype html>
 </html>
 `;
 
-const outPath = path.join(uiDir, 'astra_app.html');
+const outPath = path.join(uiDir, 'codex_app.html');
 fs.writeFileSync(outPath, html, 'utf8');
 console.log(`Built ${outPath} (${Buffer.byteLength(html, 'utf8')} bytes)`);

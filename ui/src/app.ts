@@ -60,7 +60,7 @@ type RunSummary = {
   total_file_changes: number;
 };
 
-const app = new App({ name: 'Astra Executor Monitor', version: '1.2.1' }, {});
+const app = new App({ name: 'Codex Executor Monitor', version: '1.3.0' }, {});
 const root = document.getElementById('root')!;
 
 let currentRun: RunData | null = null;
@@ -140,7 +140,7 @@ async function openFileInPane(uri: string): Promise<void> {
 async function cancelRun(runId: string): Promise<void> {
   try {
     const res = await app.callServerTool({
-      name: 'astra_app_cancel',
+      name: 'codex_app_cancel',
       arguments: { run_id: runId },
     });
     if ((res as { isError?: boolean }).isError) {
@@ -203,7 +203,7 @@ async function pollSnapshot(): Promise<void> {
     if (lockedRunId) args.run_id = lockedRunId;
 
     const res = await app.callServerTool({
-      name: 'astra_app_snapshot',
+      name: 'codex_app_snapshot',
       arguments: args,
     });
     if (gen !== pollGen) return; // Discard stale response after state transition
@@ -263,12 +263,12 @@ function renderEmpty(): void {
       <div class="header">
         <div class="title">
           <span class="dot muted"></span>
-          <span>Astra Executor Monitor</span>
+          <span>Codex Executor Monitor</span>
         </div>
         <button class="btn" id="refresh-btn">Refresh</button>
       </div>
       ${actionNotice ? `<div class="notice">${esc(actionNotice)}</div>` : ''}
-      <div class="empty">No Astra runs recorded in this server session yet.</div>
+      <div class="empty">No Codex runs recorded in this server session yet.</div>
     </div>
   `;
   document.getElementById('refresh-btn')?.addEventListener('click', () => void pollSnapshot());
@@ -276,10 +276,10 @@ function renderEmpty(): void {
 
 function renderPending(): void {
   const args = pendingInputArgs || {};
-  const model = typeof args.model === 'string' ? args.model : 'gpt-6.2-astra';
+  const model = typeof args.model === 'string' ? args.model : 'default';
   const sandbox = typeof args.sandbox === 'string' ? args.sandbox : 'workspace-write';
   const cwd = typeof args.cwd === 'string' ? args.cwd : '';
-  const prompt = typeof args.prompt === 'string' ? args.prompt.split('\n')[0].slice(0, 180) : 'Running Astra…';
+  const prompt = typeof args.prompt === 'string' ? args.prompt.split('\n')[0].slice(0, 180) : 'Running Codex…';
 
   root.innerHTML = `
     <div class="card">
@@ -411,7 +411,7 @@ function render(): void {
   const finalHtml = run.final_message
     ? `<div class="section">
         <details data-key="response" ${isRunning ? '' : 'open'}>
-          <summary class="sec-title">Astra Response</summary>
+          <summary class="sec-title">Codex Response</summary>
           <pre class="response-box" data-scroll-key="response">${esc(run.final_message)}</pre>
         </details>
       </div>`
