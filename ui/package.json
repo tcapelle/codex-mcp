@@ -1,5 +1,5 @@
 {
-  "name": "astra-mcp-app-ui",
+  "name": "codex-mcp-app-ui",
   "private": true,
   "type": "module",
   "dependencies": {
