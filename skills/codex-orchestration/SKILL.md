@@ -31,19 +31,19 @@ Pick the cleanest mechanism for the task:
 ## 4-Phase Orchestration Loop
 
 ### Phase 1: Explore & Plan (Gemini)
-- Read the relevant files and understand constraints, conventions, and existing tests.
-- Split the task into concrete, independent execution units with non-overlapping file ownership when running in parallel.
-- Write a crisp **Execution Brief** for each unit containing:
-  - **Objective**: What exact behavior or fix is required.
-  - **Scope & Files**: Exact paths to read/modify and what NOT to touch.
-  - **Constraints**: Coding style, API contracts, edge cases. Explicitly tell Codex to keep the implementation simple, avoid overly defensive boilerplate for internal invariants, and avoid bloated/speculative test suites.
-  - **Verification**: Exact test/build/lint commands Codex must run and pass.
+- **Gemini owns all exploration**: Read the relevant files, trace call sites, and understand constraints, conventions, and existing tests *before* delegating. Never hand Codex a vague brief that forces it to search or explore the repository.
+- Split the task into tight, concrete execution units (typically 1–4 files per turn, with non-overlapping file ownership when running in parallel) so each unit finishes comfortably inside the 150s timeout.
+- Write a self-contained **Execution Brief** for each unit containing:
+  - **Objective**: Exact behavior or fix required.
+  - **Context & Files**: Exact paths to read/modify, relevant symbol names / line ranges / signatures you already found, and what NOT to touch.
+  - **Constraints**: Coding style, API contracts, edge cases. Tell Codex to work directly from the provided files (no broad repo searches), stop and report back after at most 2 failed fix attempts on a blocker, keep the implementation simple, avoid overly defensive boilerplate for internal invariants, and avoid bloated/speculative test suites.
+  - **Targeted Verification**: Fast, narrow test/lint commands covering only the changed code (e.g. a single test file or case). Save full-repo test suites for Phase 4.
 
 ### Phase 2: Delegate to Codex
 - Send the Execution Brief to `codex-executor` (or directly via `codex_execute`).
 - Use `sandbox: "workspace-write"` for edits/tests, or `sandbox: "read-only"` for audits/second-opinion reviews.
-- Pass `reasoning_effort: "high"` (or `"xhigh"`) for complex architecture or hard debugging tasks.
-- Keep individual execution steps scoped so they finish comfortably within the bridge's timeout (default `150s` to fit under Antigravity's `180s` MCP call timeout); split large tasks across `codex_reply` turns if needed.
+- Right-size `reasoning_effort`: the server defaults to `high` (good for non-trivial logic/debugging). Pass `reasoning_effort: "medium"` for straightforward edits, mechanical refactors, or quick `codex_reply` review fixes so Codex does not burn timeout budget overthinking simple changes.
+- Keep every call scoped to finish well under `150s`; split larger tasks across sequential `codex_reply` turns or parallel `codex-executor` subagents instead of raising timeouts.
 
 ### Phase 3: Review & Verify (Gemini)
 - Inspect the resulting diff (`git diff` / `read_file`) and verify acceptance criteria independently.
@@ -62,3 +62,4 @@ Pick the cleanest mechanism for the task:
 - Run `codex_health` to confirm the local `codex` binary is executable and reports its version.
 - If `codex_execute` fails with an auth error, ask the user to run `codex login` in their terminal.
 - If a background `codex-executor` subagent times out on an MCP permission prompt, invoke `codex_execute` once directly from the main chat so the user can approve it.
+- If a run hits the `150s` execution timeout, check the returned activity log: usually Codex spent time exploring unspecified files or running a slow full-repo test suite. If edits are nearly done, resume once via `codex_reply` with the returned `session_id` (and `reasoning_effort: "medium"`); otherwise tighten the brief with exact file/symbol context and split into smaller steps.
