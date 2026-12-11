@@ -120,7 +120,7 @@ class ServerConfig:
         max_concurrent = _parse_positive_int_env(
             "CODEX_MAX_CONCURRENT_RUNS", 8, minimum=1, maximum=32
         )
-        model = os.environ.get("CODEX_DEFAULT_MODEL", "gpt-6.2-astra").strip() or "gpt-6.2-astra"
+        model = os.environ.get("CODEX_DEFAULT_MODEL", "gpt-6.3-astra").strip() or "gpt-6.3-astra"
         raw_effort = os.environ.get("CODEX_DEFAULT_REASONING_EFFORT", "high").strip().lower()
         effort = raw_effort if raw_effort in REASONING_EFFORT_CONFIG else "high"
         raw_auth = os.environ.get("CODEX_AUTH_MODE", "subscription").strip().lower()

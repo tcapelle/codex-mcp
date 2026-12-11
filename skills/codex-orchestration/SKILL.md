@@ -27,7 +27,7 @@ description: >-
 
 2. **Delegate (Codex)**
    - Default sandbox is `workspace-write` (use `read-only` for audits/reviews).
-   - Server defaults to `gpt-6.2-astra` at `high` effort. Pass `reasoning_effort: "medium"` and/or `model: "gpt-6.2-sol"` for mechanical edits or quick `codex_reply` review fixes to avoid over-verifying inside the 150s timeout.
+   - Server defaults to `gpt-6.3-astra` at `high` effort. Pass `reasoning_effort: "medium"` and/or `model: "gpt-6.2-sol"` for mechanical edits or quick `codex_reply` review fixes to avoid over-verifying inside the 150s timeout.
 
 3. **Review & Verify (Gemini)**
    - Inspect `git diff` and enforce high signal-to-noise before accepting:

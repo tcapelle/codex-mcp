@@ -204,7 +204,7 @@ if "resume" in sys.argv:
     print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "RESUMED:" + prompt}}), flush=True)
     print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 5, "output_tokens": 3}}), flush=True)
     sys.exit(0)
-assert "-m" in sys.argv and sys.argv[sys.argv.index("-m") + 1] == "gpt-6.2-astra"
+assert "-m" in sys.argv and sys.argv[sys.argv.index("-m") + 1] == "gpt-6.3-astra"
 assert 'model_reasoning_effort="high"' in sys.argv
 print(json.dumps({"type": "thread.started", "thread_id": sid}), flush=True)
 print(json.dumps({"type": "item.started", "item": {"type": "command_execution", "command": "ls -la"}}), flush=True)

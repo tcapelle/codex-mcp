@@ -36,7 +36,7 @@ Global Antigravity plugin and hardened zero-dependency Python MCP stdio bridge t
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `CODEX_DEFAULT_MODEL` | `gpt-6.2-astra` | Default model slug when callers omit `model`. |
+| `CODEX_DEFAULT_MODEL` | `gpt-6.3-astra` | Default model slug when callers omit `model`. |
 | `CODEX_DEFAULT_REASONING_EFFORT` | `high` | Default reasoning effort (`low`, `medium`, `high`, `xhigh`) when callers omit `reasoning_effort`. |
 | `CODEX_AUTH_MODE` | `subscription` | `subscription` (strips `OPENAI_API_KEY`/`CODEX_API_KEY`/`OPENAI_BASE_URL` and forces `model_provider="openai"`) or `api-key`. |
 | `CODEX_BIN` | auto-discovered | Explicit path to `codex` binary (otherwise resolved from `PATH` and standard bin dirs). |
